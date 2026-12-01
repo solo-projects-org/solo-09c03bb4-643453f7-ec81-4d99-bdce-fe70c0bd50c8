@@ -14,16 +14,25 @@
 实现：把所有矩形边界（含钢板 0 与长宽）做坐标压缩，得到若干原子格；
 每个原子格内部不存在任何矩形边界，因此只需找出覆盖该格的最大序号单，
 格面积 ``dx * dy`` 整体归入其结论。整数毫米坐标保证所有面积均为整数。
+
+面积交接（handover）
+--------------------
+:func:`compute_handover` 复用同一套覆盖规则，对比一次补录/撤单前后两个
+“有效单集合”，找出**判定来源（覆盖该格的最大序号单）发生变化**的原子格，
+按 ``(前序号, 后序号)`` 分组汇总面积与两边结论。某一侧没有有效单覆盖时
+该侧记为未检（``seq=None``、``verdict="uninspected"``）；即使前后结论
+相同，只要来源单换了也计入交接；两侧来源完全一致时返回空明细。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Optional, Sequence
 
 VERDICT_PASS = "pass"
 VERDICT_REPAINT = "repaint"
 VALID_VERDICTS = (VERDICT_PASS, VERDICT_REPAINT)
+VERDICT_UNINSPECTED = "uninspected"
 
 
 class AccountingError(ValueError):
@@ -102,15 +111,12 @@ def validate_rectangle(length_mm: int, width_mm: int, rect: Rectangle) -> None:
         )
 
 
-def compute_areas(
+def _validated_grid(
     length_mm: int,
     width_mm: int,
     orders: Sequence[InspectionAreaInput],
-) -> AreaBreakdown:
-    """按“仍有效 + 序号最大优先”核算三块面积（平方毫米，整数）。"""
-    if length_mm <= 0 or width_mm <= 0:
-        raise AccountingError("钢板长宽必须为正整数")
-
+) -> tuple[list[int], list[int]]:
+    """校验全部单据并返回压缩后的坐标轴（含钢板边界 0 与长宽）。"""
     x_coords: set[int] = {0, length_mm}
     y_coords: set[int] = {0, width_mm}
     for order in orders:
@@ -121,9 +127,36 @@ def compute_areas(
         x_coords.add(order.rect.x2)
         y_coords.add(order.rect.y1)
         y_coords.add(order.rect.y2)
+    return sorted(x_coords), sorted(y_coords)
 
-    xs = sorted(x_coords)
-    ys = sorted(y_coords)
+
+def _cell_winner(
+    orders: Sequence[InspectionAreaInput],
+    xa: int,
+    xb: int,
+    ya: int,
+    yb: int,
+) -> Optional[InspectionAreaInput]:
+    """原子格 ``[xa, xb) × [ya, yb)`` 的判定来源：覆盖该格且序号最大的单。"""
+    winner: Optional[InspectionAreaInput] = None
+    for order in orders:
+        if order.rect.covers_cell(xa, xb, ya, yb):
+            # 序号板内唯一；严格大于即可，取到的就是最大序号。
+            if winner is None or order.seq > winner.seq:
+                winner = order
+    return winner
+
+
+def compute_areas(
+    length_mm: int,
+    width_mm: int,
+    orders: Sequence[InspectionAreaInput],
+) -> AreaBreakdown:
+    """按“仍有效 + 序号最大优先”核算三块面积（平方毫米，整数）。"""
+    if length_mm <= 0 or width_mm <= 0:
+        raise AccountingError("钢板长宽必须为正整数")
+
+    xs, ys = _validated_grid(length_mm, width_mm, orders)
 
     pass_area = 0
     repaint_area = 0
@@ -141,12 +174,7 @@ def compute_areas(
                 continue
             cell_area = dx * dy
 
-            winner: InspectionAreaInput | None = None
-            for order in orders:
-                if order.rect.covers_cell(xa, xb, ya, yb):
-                    # 序号板内唯一；严格大于即可，取到的就是最大序号。
-                    if winner is None or order.seq > winner.seq:
-                        winner = order
+            winner = _cell_winner(orders, xa, xb, ya, yb)
 
             if winner is None:
                 uninspected_area += cell_area
@@ -163,3 +191,110 @@ def compute_areas(
             f"{length_mm * width_mm}"
         )
     return breakdown
+
+
+# --------------------------------------------------------------------------- #
+# 面积交接：一次补录/撤单前后，判定来源发生变化的区域分组汇总
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True, slots=True)
+class HandoverGroup:
+    """一组判定来源从 ``before_seq`` 换成 ``after_seq`` 的原子格面积。
+
+    某一侧没有有效单覆盖时该侧 ``seq`` 为 ``None``、结论为
+    ``"uninspected"``（未检）。两侧结论允许相同——只要来源单不同就计入。
+    """
+
+    before_seq: Optional[int]
+    before_verdict: str
+    after_seq: Optional[int]
+    after_verdict: str
+    area_mm2: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "before_seq": self.before_seq,
+            "before_verdict": self.before_verdict,
+            "after_seq": self.after_seq,
+            "after_verdict": self.after_verdict,
+            "area_mm2": self.area_mm2,
+        }
+
+
+def compute_handover(
+    length_mm: int,
+    width_mm: int,
+    before_orders: Sequence[InspectionAreaInput],
+    after_orders: Sequence[InspectionAreaInput],
+) -> list[HandoverGroup]:
+    """对比操作前后两个有效单集合，按 (前序号, 后序号) 分组汇总交接面积。
+
+    判定来源 = 覆盖该格且序号最大的有效单（与 :func:`compute_areas` 同一套
+    覆盖规则）。前后来源序号不同的原子格计入交接；``None`` 表示该侧无有效
+    单覆盖（未检）。全部原子格来源一致时返回空列表。
+
+    分组按面积降序返回（同面积再按前后序号升序，``None`` 排在最后），
+    便于交班时先看最大的交接块。
+    """
+    if length_mm <= 0 or width_mm <= 0:
+        raise AccountingError("钢板长宽必须为正整数")
+
+    before = list(before_orders)
+    after = list(after_orders)
+    # 网格取前后两个集合矩形边界的并集，保证任一侧的来源边界都是原子格边界。
+    xs, ys = _validated_grid(length_mm, width_mm, before + after)
+
+    verdict_by_seq: dict[int, str] = {}
+    for order in before + after:
+        verdict_by_seq[order.seq] = order.verdict
+
+    areas: dict[tuple[Optional[int], Optional[int]], int] = {}
+    for i in range(len(xs) - 1):
+        xa, xb = xs[i], xs[i + 1]
+        dx = xb - xa
+        if dx <= 0:
+            continue
+        for j in range(len(ys) - 1):
+            ya, yb = ys[j], ys[j + 1]
+            dy = yb - ya
+            if dy <= 0:
+                continue
+            before_winner = _cell_winner(before, xa, xb, ya, yb)
+            after_winner = _cell_winner(after, xa, xb, ya, yb)
+            before_seq = before_winner.seq if before_winner is not None else None
+            after_seq = after_winner.seq if after_winner is not None else None
+            if before_seq == after_seq:
+                continue  # 判定来源未变（含两侧都未检），不计交接。
+            key = (before_seq, after_seq)
+            areas[key] = areas.get(key, 0) + dx * dy
+
+    def verdict_of(seq: Optional[int]) -> str:
+        return VERDICT_UNINSPECTED if seq is None else verdict_by_seq[seq]
+
+    groups = [
+        HandoverGroup(
+            before_seq=b_seq,
+            before_verdict=verdict_of(b_seq),
+            after_seq=a_seq,
+            after_verdict=verdict_of(a_seq),
+            area_mm2=area,
+        )
+        for (b_seq, a_seq), area in areas.items()
+    ]
+    groups.sort(
+        key=lambda g: (
+            -g.area_mm2,
+            g.before_seq is None,
+            g.before_seq or 0,
+            g.after_seq is None,
+            g.after_seq or 0,
+        )
+    )
+
+    total = sum(g.area_mm2 for g in groups)
+    if total > length_mm * width_mm:
+        # 原子格互不重叠且铺满整板，交接面积不可能超过板面积；超出即逻辑被破坏。
+        raise AccountingError(
+            f"交接面积异常：合计 {total} 超过板面积 {length_mm * width_mm}"
+        )
+    return groups

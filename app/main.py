@@ -19,14 +19,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import service
-from .errors import ApiError
+from .errors import ApiError, ValidationFailed
 from .schemas import (
     AreasOut,
+    HandoverOut,
     InspectionCreate,
     InspectionOut,
     InspectionResultOut,
     PlateCreate,
     PlateOut,
+    normalize_operation,
 )
 
 app = FastAPI(
@@ -95,6 +97,7 @@ def root() -> dict:
             "GET  /plates/{plate_no}/inspections/{seq}",
             "POST /plates/{plate_no}/inspections/{seq}/cancel",
             "DELETE /plates/{plate_no}/inspections/{seq}",
+            "GET  /plates/{plate_no}/inspections/{seq}/handover?operation=create|cancel",
         ],
         "api_prefix_alias": "/api",
     }
@@ -200,6 +203,35 @@ def cancel_inspection(plate_no: str, seq: int) -> dict:
 def delete_inspection(plate_no: str, seq: int) -> dict:
     """撤单的 REST 风格别名：等价于 POST .../cancel（软撤单，保留记录）。"""
     return _flatten_areas(service.cancel_inspection(plate_no, seq))
+
+
+# --------------------------------------------------------------------------- #
+# 面积交接留档
+# --------------------------------------------------------------------------- #
+
+@api_router.get(
+    "/plates/{plate_no}/inspections/{seq}/handover",
+    response_model=HandoverOut,
+    tags=["handovers"],
+)
+def get_handover(
+    plate_no: str,
+    seq: int,
+    operation: str = Query(
+        description="操作类型：create=补录，cancel=撤单（兼容 补录/撤单 等中文别名）",
+        examples=["create"],
+    ),
+) -> dict:
+    """查询单次补录/撤单引起的面积交接（判定来源变化的分组明细）。
+
+    只读取该操作当时留下的留档：后续操作与服务重启不影响查询结果。
+    启用留档前的历史操作返回 ``archived=false``（未留档）。
+    """
+    try:
+        op = normalize_operation(operation)
+    except ValueError as exc:
+        raise ValidationFailed(str(exc)) from exc
+    return service.get_handover(plate_no, seq, op)
 
 
 # 同一套路由同时暴露在根路径与 /api 前缀下。

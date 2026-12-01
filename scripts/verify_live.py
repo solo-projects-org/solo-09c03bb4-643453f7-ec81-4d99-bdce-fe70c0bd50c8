@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""收尾实测脚本：对运行中的 API 做三组关键验证。
+"""收尾实测脚本：对运行中的 API 做四组关键验证。
 
   A. 撤单后恢复较早判定（含“迟到单按序号排序”）；
   B. 同板操作交错并发提交：最终面积必须等于独立暴力网格预言机，
      且反映所有已生效变更；
   C. 重算 A 板的同时，B 板交错报检并随时查到与预言机一致的新面积
-     （跨板互不阻塞）。
+     （跨板互不阻塞）；
+  D. 面积交接留档：同结论换单照算、撤单镜像交接、重复撤单沿用首次
+     明细、来源未变返回空明细、无有效单一侧标未检、后续操作不影响
+     已留档明细。
 
 仅用标准库。用法：
     python3 scripts/verify_live.py [BASE_URL]
@@ -23,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -50,7 +54,9 @@ def call(method: str, path: str, body=None, timeout: float = 30.0):
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+    # 查询参数可能含中文别名（如 operation=撤单），按 URL 规则百分号编码。
+    url = BASE + urllib.parse.quote(path, safe="/?=&%")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -304,12 +310,129 @@ def scenario_cross_plate(stamp: str) -> None:
           f"http={st_a} got={areas_tuple(areas_a) if isinstance(areas_a, dict) else areas_a}")
 
 
+# --------------------------------------------------------------------------- #
+# D. 面积交接留档：同结论换单 / 撤单恢复 / 重复撤单沿用 / 空明细 / 未检侧
+# --------------------------------------------------------------------------- #
+
+def handover_map(payload: dict) -> dict:
+    """响应 groups -> {(before_seq, after_seq): (area, before_verdict, after_verdict)}"""
+    return {
+        (g["before_seq"], g["after_seq"]):
+            (g["area_mm2"], g["before_verdict"], g["after_verdict"])
+        for g in payload.get("groups", [])
+    }
+
+
+def scenario_handover(stamp: str) -> None:
+    print("\n=== D. 面积交接留档（同结论换单 / 撤单 / 幂等 / 空明细 / 未检侧）===")
+    plate = f"VERIFY-HANDOVER-{stamp}"
+    L, W = 1200, 600
+    total = L * W
+    register(plate, L, W)
+
+    # 1) seq1 整板合格：整板从未检交给 seq1。
+    st, payload = post_order(plate, {"seq": 1, "x1": 0, "y1": 0, "x2": L,
+                                     "y2": W, "verdict": "pass"})
+    h = payload.get("handover", {})
+    check("补录响应自带交接留档（整板 未检->seq1）",
+          st == 201 and handover_map(h) == {(None, 1): (total, "uninspected", "pass")},
+          f"http={st} groups={h.get('groups')}")
+
+    # 2) seq2 局部返涂 60000。
+    st, payload = post_order(plate, {"seq": 2, "x1": 100, "y1": 100, "x2": 400,
+                                     "y2": 300, "verdict": "repaint"})
+    check("seq2 补录留档（seq1->seq2 60000）",
+          st == 201 and handover_map(payload.get("handover", {})) ==
+          {(1, 2): (60_000, "pass", "repaint")},
+          f"http={st}")
+
+    # 3) seq3 迟到补录合格：与 seq2 重叠 10000 改判；其余 30000 来源 1->3
+    #    结论同为合格——同结论换单照算（两班复检场景）。
+    st, payload = post_order(plate, {"seq": 3, "x1": 0, "y1": 0, "x2": 200,
+                                     "y2": 200, "verdict": "pass"})
+    expected3 = {(1, 3): (30_000, "pass", "pass"),
+                 (2, 3): (10_000, "repaint", "pass")}
+    check("seq3 补录留档含同结论换单组（1->3 合格->合格 30000）",
+          st == 201 and handover_map(payload.get("handover", {})) == expected3,
+          f"http={st} groups={payload.get('handover', {}).get('groups')}")
+
+    # 4) 查询接口按 板号+序号+操作类型 取回同一明细。
+    st, payload = call("GET", f"/plates/{plate}/inspections/3/handover?operation=create")
+    check("查询补录交接明细与提交时一致",
+          st == 200 and payload.get("archived") is True
+          and handover_map(payload) == expected3
+          and payload.get("total_area_mm2") == 40_000,
+          f"http={st} archived={payload.get('archived')}")
+
+    # 5) 撤 seq3：镜像交接（3->2 恢复返涂 10000，3->1 恢复合格 30000）。
+    st, payload = call("POST", f"/plates/{plate}/inspections/3/cancel")
+    expected_cancel3 = {(3, 2): (10_000, "pass", "repaint"),
+                        (3, 1): (30_000, "pass", "pass")}
+    check("撤 seq3 留档为镜像交接",
+          st == 200 and handover_map(payload.get("handover", {})) == expected_cancel3,
+          f"http={st}")
+
+    # 6) 重复撤单 + 查询（中文别名“撤单”）：沿用首次撤单的明细。
+    st, payload = call("POST", f"/plates/{plate}/inspections/3/cancel")
+    same = (st == 200 and payload.get("changed") is False
+            and handover_map(payload.get("handover", {})) == expected_cancel3)
+    st2, payload2 = call("GET", f"/plates/{plate}/inspections/3/handover?operation=撤单")
+    check("重复撤单沿用首次明细（含中文操作别名查询）",
+          same and st2 == 200 and handover_map(payload2) == expected_cancel3,
+          f"http={st}/{st2}")
+
+    # 7) 撤 seq2 再撤 seq1：交回 seq1，最终整板回到未检侧。
+    st, payload = call("DELETE", f"/plates/{plate}/inspections/2")
+    check("撤 seq2 留档（2->1 60000）",
+          st == 200 and handover_map(payload.get("handover", {})) ==
+          {(2, 1): (60_000, "repaint", "pass")}, f"http={st}")
+    st, payload = call("POST", f"/plates/{plate}/inspections/1/cancel")
+    h = payload.get("handover", {})
+    check("撤 seq1 后整板交回未检（after 侧 seq=null verdict=uninspected）",
+          st == 200 and handover_map(h) == {(1, None): (total, "pass", "uninspected")}
+          and h["groups"][0]["after_seq"] is None, f"http={st}")
+
+    # 8) 空明细：先补高序号整板单，再迟到补低序号单（处处被压住）。
+    plate2 = f"VERIFY-HANDOVER-EMPTY-{stamp}"
+    register(plate2, 100, 100)
+    post_order(plate2, {"seq": 9, "x1": 0, "y1": 0, "x2": 100, "y2": 100,
+                        "verdict": "repaint"})
+    st, payload = post_order(plate2, {"seq": 4, "x1": 0, "y1": 0, "x2": 100,
+                                      "y2": 100, "verdict": "pass"})
+    h = payload.get("handover", {})
+    check("判定来源未变时返回空明细（changed=false, groups=[]）",
+          st == 201 and h.get("changed") is False and h.get("groups") == []
+          and h.get("total_area_mm2") == 0, f"http={st}")
+    st, payload = call("GET", f"/plates/{plate2}/inspections/4/handover?operation=create")
+    check("空明细同样已留档可查（archived=true）",
+          st == 200 and payload.get("archived") is True
+          and payload.get("groups") == [], f"http={st}")
+
+    # 9) 错误路径：有效单查撤单交接 404；非法操作类型 422。
+    st, payload = call("GET", f"/plates/{plate2}/inspections/9/handover?operation=cancel")
+    check("有效单查撤单交接 -> 404 handover_not_found",
+          st == 404 and payload.get("error", {}).get("code") == "handover_not_found",
+          f"http={st}")
+    st, _ = call("GET", f"/plates/{plate2}/inspections/9/handover?operation=bogus")
+    check("无法识别的操作类型 -> 422", st == 422, f"http={st}")
+
+    # 10) 后续操作不影响已留档明细：再补单/撤单后复查 seq4 的补录留档。
+    post_order(plate2, {"seq": 10, "x1": 0, "y1": 0, "x2": 50, "y2": 50,
+                        "verdict": "pass"})
+    call("POST", f"/plates/{plate2}/inspections/9/cancel")
+    st, payload = call("GET", f"/plates/{plate2}/inspections/4/handover?operation=create")
+    check("后续补录/撤单后原明细不变",
+          st == 200 and payload.get("groups") == []
+          and payload.get("changed") is False, f"http={st}")
+
+
 def main() -> int:
     wait_health()
     stamp = f"{time.strftime('%H%M%S')}-{os.getpid()}"
     scenario_cancel_restore(stamp)
     scenario_same_plate_concurrency(stamp)
     scenario_cross_plate(stamp)
+    scenario_handover(stamp)
 
     print("\n" + "=" * 78)
     print(f"通过断言 {PASS_COUNT} 条；失败 {len(FAILURES)} 条。")
@@ -318,7 +441,8 @@ def main() -> int:
         for item in FAILURES:
             print(" -", item)
         return 1
-    print("🎉 全部实测通过：撤单恢复、迟到序号排序、同板交错并发、跨板并发均符合预期。")
+    print("🎉 全部实测通过：撤单恢复、迟到序号排序、同板交错并发、跨板并发、"
+          "面积交接留档（同结论换单/撤单/幂等/空明细/未检侧）均符合预期。")
     return 0
 
 

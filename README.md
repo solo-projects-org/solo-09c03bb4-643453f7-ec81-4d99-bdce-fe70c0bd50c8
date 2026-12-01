@@ -7,10 +7,16 @@
 面积。检验单与面积在同一个 SQLite 事务内生效，核算失败整体回滚、沿用原数据；
 同板交错提交由 `BEGIN IMMEDIATE` 串行化，最终面积反映所有已生效变更。
 
+两班先后复检同一片区域时，结论可能一样、支撑判定的检验单却换了。每次
+补录/撤单都会在**同一事务**里留下一条**面积交接**记录：按（前检验序号 →
+后检验序号）分组，列出各组面积与两边结论（某一侧无有效单覆盖时标未检；
+结论相同但来源换了也照算）。交班时按 `板号 + 检验序号 + 操作类型` 查询
+单次操作引起的面积交接，找到对应的检验员复核。
+
 - 技术栈：FastAPI + Pydantic v2 + SQLite（WAL）+ Uvicorn
 - 启动：`docker compose up --build`，文档地址 <http://localhost:8000/docs>
 - 试跑：`docker compose run --rm demo` 或 `bash scripts/demo.sh`
-- 复核：`python scripts/verify_live.py`（含撤单恢复、交错并发、暴力预言机对拍）
+- 复核：`python scripts/verify_live.py`（含撤单恢复、交错并发、暴力预言机对拍、交接留档）
 
 ---
 
@@ -26,9 +32,19 @@
 | 合格 / 返涂结论 | `verdict: pass | repaint` | 兼容中文 `合格/返涂/结论` 及 `conclusion/result`、嵌套 `rect`、`x/y/width/height` 等别名 |
 | 重叠处取仍有效且序号最大的单 | `app/accounting.py:compute_areas` | 坐标压缩成原子格，每格选 `seq` 最大的 active 单；只按序号排序，迟到同规则 |
 | 按板号读取已核算面积 | `GET /plates/{plate_no}/areas` | 读 `plate_areas` 已提交结果：`pass_area_mm2 / repaint_area_mm2 / uninspected_area_mm2` |
+| **单次补录/撤单的面积交接查询** | `GET .../inspections/{seq}/handover?operation=create\|cancel` → `app/service.py:get_handover` | 按板号+检验序号+操作类型查留档；操作类型兼容 `补录/撤单` 等别名 |
+| 判定来源变化按前后序号分组 | `app/accounting.py:compute_handover` | 沿用同一套覆盖规则对比操作前后两个有效单集合；来源换了才计入，按 `(before_seq, after_seq)` 分组，列出各组面积与两边结论 |
+| 某一侧无有效单覆盖标未检 | 同上 | 该侧 `seq=null`、`verdict="uninspected"` |
+| 结论相同但来源换了也照算 | 同上 | 分组只看来源序号是否变化，不看结论是否相同 |
+| 判定来源没变返回空明细 | 同上 | `changed=false`、`groups=[]`、`total_area_mm2=0`（仍属已留档） |
+| 留档、单据变更、核算面积一起生效 | `service._record_handover` + 单事务 | 交接留档与检验单、`plate_areas` 同事务写入；任一步失败整体回滚，沿用原状态 |
+| 重复撤单沿用首次明细 | `service.cancel_inspection` 幂等分支 | 不再写新行，直接返回首次撤单的留档 |
+| 查一笔只用那次操作留下的资料 | `service.get_handover` 只读留档行 | 不按当前单据状态重算；查询期间同板/跨板照常报检撤单（WAL 读不阻塞写） |
+| 后续操作或重启后仍可查到原明细 | `area_handovers` 表持久化 | 留档只由该次操作写入，之后任何操作/重启都不改变 |
+| 启用前的操作标明未留档 | `service._legacy_handover_dict` | 既有库自动补建 `area_handovers` 表；无留档行的历史操作返回 `archived=false` + `message` |
 | 重算一块板时别的板可先报检并查到新面积 | WAL + 每请求短事务 + `POST .../recalculate` | 无应用级全局锁；读面积不阻塞写；跨板并发实测通过 |
-| 同板交错提交反映所有已生效变更 | `service._run_write` 用 `BEGIN IMMEDIATE` | 写事务串行化，事务内读全部 active 单重算后一起提交；并发测试 50 项全绿 |
-| 检验单和面积一起生效，核算失败沿用原数据 | 单事务 + 异常 rollback | 故障注入测试验证：核算抛错时 500，单据与面积均回滚 |
+| 同板交错提交反映所有已生效变更 | `service._run_write` 用 `BEGIN IMMEDIATE` | 写事务串行化，事务内读全部 active 单重算后一起提交；并发测试全绿 |
+| 检验单和面积一起生效，核算失败沿用原数据 | 单事务 + 异常 rollback | 故障注入测试验证：核算抛错时 500，单据、面积、留档均回滚 |
 | Docker Compose 启动 + 可试跑请求 | `Dockerfile`、`docker-compose.yml`、`scripts/` | 含 API 服务、健康检查、可选 `demo` 一次性试跑容器、curl 脚本、Python 演示与实测脚本 |
 
 所有业务路由同时挂载在根路径和 `/api` 前缀下（`/plates` 与 `/api/plates`
@@ -50,6 +66,17 @@
 （`scripts/verify_live.py` 与 `tests/test_accounting.py` 中的 oracle 即
 如此实现，与坐标压缩实现相互独立，30 组随机对拍全部一致）。
 
+**面积交接（handover）规则**（`app/accounting.py:compute_handover`）：
+
+1. 一次补录/撤单都有操作前、操作后两个“有效单集合”。对每个原子格分别取
+   两个集合下的判定来源（覆盖该格且序号最大的有效单），来源序号不同的
+   格子才计入交接——**即使前后结论相同**（两班复检都判合格），只要支撑
+   判定的单换了也照算；来源完全一致时整体返回空明细。
+2. 交接按 `(前检验序号, 后检验序号)` 分组汇总面积，并给出两边结论；
+   某一侧没有有效单覆盖时，该侧记 `seq=null`、`verdict="uninspected"`（未检）。
+3. 分组按面积降序返回，便于交班时先看最大的交接块；`tests/test_handover.py`
+   用逐平方毫米暴力预言机对拍 20 组随机前后集合，全部一致。
+
 **撤单恢复示例**（板 1200×600 = 720000 mm²）：
 
 | 操作 | 合格 | 返涂 | 未检 | 说明 |
@@ -61,21 +88,33 @@
 | 撤 seq3 | 660000 | 60000 | 0 | **恢复 seq2 的较早判定** |
 | 撤 seq2（DELETE 别名） | 720000 | 0 | 0 | **恢复 seq1 整板合格** |
 
+同一流程的面积交接留档（`GET .../inspections/{seq}/handover?operation=...`）：
+
+| 操作 | 交接分组（前单 → 后单：面积，前结论 → 后结论） |
+| --- | --- |
+| 补 seq1 | 未检 → seq1：720000，uninspected → pass |
+| 补 seq2 | seq1 → seq2：60000，pass → repaint |
+| 补 seq3 | seq1 → seq3：30000，pass → pass（**同结论换单照算**）；seq2 → seq3：10000，repaint → pass |
+| 撤 seq3 | seq3 → seq2：10000，pass → repaint；seq3 → seq1：30000，pass → pass |
+| 撤 seq2 | seq2 → seq1：60000，repaint → pass |
+
 ## 3. 并发与事务设计
 
 - 每个请求/服务调用使用独立 `sqlite3` 连接（FastAPI 同步端点在线程池执行），
   连接打开即建表、设置 `busy_timeout=30000`、`foreign_keys=ON`、
   `journal_mode=WAL`、`synchronous=NORMAL`。
 - 写操作统一走 `_run_write`：`BEGIN IMMEDIATE` 立即获取写锁 →
-  校验/插入或撤单 → 读取该板全部 active 单 → 纯函数重算 → upsert
-  `plate_areas` → `COMMIT`；任何异常 `ROLLBACK`。
-- SQLite 写事务全局串行但每次仅毫秒级；WAL 下 `GET areas` 读已提交结果
-  不被阻塞。重算 A 板期间 B 板的报检/查询只在写锁上短暂等待。
+  校验/插入或撤单 → **写入面积交接留档** → 读取该板全部 active 单 →
+  纯函数重算 → upsert `plate_areas` → `COMMIT`；任何异常 `ROLLBACK`。
+  留档、单据、面积三者同事务，不存在“单已生效、留档或面积还是旧值”的窗口。
+- SQLite 写事务全局串行但每次仅毫秒级；WAL 下 `GET areas` / `GET handover`
+  读已提交结果不被阻塞。重算 A 板期间 B 板的报检/查询只在写锁上短暂等待。
 - 同一板的交错提交：后获得写锁的事务在重算时能读到所有已提交的单据
   （包括其他线程刚提交的），所以最终面积必然反映全部已生效变更；
   `UNIQUE(plate_no, seq)` 同时防止并发插入同序号。
-- 面积表 `plate_areas` 是核算结果的唯一读取来源，与检验单在同一事务更新，
-  不存在“单已生效、面积还是旧值”的窗口。
+- 面积表 `plate_areas` 是核算结果的唯一读取来源，与检验单在同一事务更新；
+  `area_handovers` 按 `UNIQUE(plate_no, seq, operation)` 兜底，重复撤单幂等
+  沿用首次明细，留档一旦写入就不再被后续操作修改。
 
 ## 4. 目录结构
 
@@ -88,18 +127,19 @@
 ├── app/
 │   ├── main.py                 # FastAPI 路由（根路径与 /api 双挂载）、异常处理
 │   ├── schemas.py              # Pydantic 模型 + 中英文/别名入站归一化
-│   ├── service.py              # 事务性业务层（登记/补录/撤单/重算/查询）
-│   ├── accounting.py           # 纯函数面积核算（坐标压缩 + 最大序号优先）
-│   ├── db.py                   # SQLite 连接、PRAGMA、schema
+│   ├── service.py              # 事务性业务层（登记/补录/撤单/重算/交接留档/查询）
+│   ├── accounting.py           # 纯函数面积核算 + 面积交接（坐标压缩 + 最大序号优先）
+│   ├── db.py                   # SQLite 连接、PRAGMA、schema（含 area_handovers 表）
 │   └── errors.py               # 领域错误 -> HTTP 状态码
 ├── scripts/
 │   ├── demo.sh                 # 可直接试跑的 curl 请求序列（唯一板号，可反复跑）
 │   ├── demo_api.py             # 纯标准库端到端演示（带断言，容器 demo 服务用）
-│   └── verify_live.py          # 收尾实测：撤单恢复 + 同板/跨板并发 + 暴力预言机
+│   └── verify_live.py          # 收尾实测：撤单恢复 + 同板/跨板并发 + 交接留档 + 暴力预言机
 └── tests/
     ├── conftest.py             # 每测试独立临时 DB + TestClient
     ├── test_accounting.py      # 算法/优先级/迟到/撤单/30 组随机对拍
     ├── test_api.py             # HTTP 全流程、别名、错误码、故障注入回滚
+    ├── test_handover.py        # 交接分组/同结论换单/未检侧/空明细/未留档/回滚/随机对拍
     └── test_concurrency.py      # 多线程服务层 + 真实 uvicorn 的 HTTP 交错并发
 ```
 
@@ -171,6 +211,7 @@ python -m pytest tests/ -q
 | GET | `/plates/{plate_no}/inspections/{seq}` | 单张单据 | 200 |
 | POST | `/plates/{plate_no}/inspections/{seq}/cancel` | 撤单（软删 + 重算，幂等） | 200 |
 | DELETE | `/plates/{plate_no}/inspections/{seq}` | 撤单的 REST 别名 | 200 |
+| GET | `/plates/{plate_no}/inspections/{seq}/handover` | **单次补录/撤单的面积交接留档**；`?operation=create|cancel`（兼容 `补录/撤单` 等别名） | 200 |
 
 检验单请求体（规范）：
 
@@ -208,8 +249,41 @@ python -m pytest tests/ -q
 }
 ```
 
-变更类响应为 `{"inspection": {...}, "areas": {...}, "changed": true}`，
-同时把面积字段平铺到顶层（`r.json()["repaint_area_mm2"]` 可直接取）。
+变更类响应为 `{"inspection": {...}, "areas": {...}, "changed": true,
+"handover": {...}}`，同时把面积字段平铺到顶层
+（`r.json()["repaint_area_mm2"]` 可直接取）；`handover` 即本次操作留下
+的面积交接记录，与随后 `GET .../handover` 查到的内容一致。
+
+面积交接响应字段（`GET /plates/{plate_no}/inspections/{seq}/handover?operation=create|cancel`）：
+
+```json
+{
+  "plate_no": "P-001",
+  "seq": 3,
+  "operation": "create",
+  "operation_label": "补录",
+  "archived": true,
+  "changed": true,
+  "total_area_mm2": 40000,
+  "groups": [
+    {"before_seq": 1, "before_verdict": "pass",
+     "after_seq": 3, "after_verdict": "pass", "area_mm2": 30000},
+    {"before_seq": 2, "before_verdict": "repaint",
+     "after_seq": 3, "after_verdict": "pass", "area_mm2": 10000}
+  ],
+  "recorded_at": "2026-12-01 19:05:47"
+}
+```
+
+- `groups[]`：一组判定来源交接，`before_seq` 的单把 `area_mm2` 交给
+  `after_seq`；某一侧无有效单覆盖时该侧 `seq=null`、
+  `verdict="uninspected"`（未检）。结论相同但来源换了照列（上例第一组
+  `pass → pass`）。判定来源完全没变时 `changed=false`、`groups=[]`。
+- `archived=false` 表示该操作发生于留档功能启用前（既有库），此时
+  `groups` 为空并附 `message: "...未留档"`；这不是错误，仍返回 200。
+- 撤单留档用 `?operation=cancel` 查询；重复撤单返回的与首次相同。
+- 错误码：板号/序号不存在 404；单仍有效却查撤单交接 404
+  `handover_not_found`；`operation` 缺失或无法识别 422。
 
 ### 可复制的最小 curl 序列
 
@@ -231,23 +305,29 @@ curl -sS -X POST $BASE/plates/$P/inspections -H 'Content-Type: application/json'
 
 curl -sS $BASE/plates/$P/areas          # 期望 pass=670000 repaint=50000 uninspected=0
 
+# 面积交接：seq3 补录从哪些单接过了多少面积（含同结论换单 1->3 合格->合格 30000）
+curl -sS "$BASE/plates/$P/inspections/3/handover?operation=create"
+
 curl -sS -X POST $BASE/plates/$P/inspections/3/cancel   # 恢复 seq2：pass=660000 repaint=60000
+curl -sS "$BASE/plates/$P/inspections/3/handover?operation=cancel"  # 撤单交接（镜像）
 curl -sS -X DELETE $BASE/plates/$P/inspections/2         # 恢复 seq1：pass=720000
+curl -sS "$BASE/plates/$P/inspections/2/handover?operation=cancel"  # seq2->seq1 60000
 curl -sS $BASE/plates/$P/areas
 ```
 
-状态码约定：`201` 已创建；`404` 板号/序号不存在；`409` 板号重复或板内序号
-重复；`422` 坐标/结论/参数校验失败；`500 accounting_failed` 核算失败且
-事务已回滚（原数据不变）。
+状态码约定：`201` 已创建；`404` 板号/序号不存在（查撤单交接时单仍有效为
+`handover_not_found`）；`409` 板号重复或板内序号重复；`422` 坐标/结论/
+参数校验失败；`500 accounting_failed` 核算失败且事务已回滚（原数据不变）。
 
 ## 7. 实测结果（本次收尾在工作区实际执行）
 
-> 环境：Debian 12 沙箱（无 Docker 守护进程），Python 3.11 独立虚拟环境，
-> FastAPI 0.165 / Pydantic 2.14 / Uvicorn / pytest 9。服务以
-> `uvicorn app.main:app --host 127.0.0.1 --port 8000` + 临时 SQLite 库
-> 实际启动，以下结果均来自真实 HTTP 请求与测试运行。
+> 环境：Debian 12 沙箱（无 Docker 守护进程），Python 3.11 独立虚拟环境
+> （ensurepip 缺失，用 get-pip 引导），FastAPI 0.165 / Pydantic 2.14 /
+> Uvicorn 0.55 / pytest 9。服务以 `uvicorn app.main:app --host 127.0.0.1
+> --port 8000` + 临时 SQLite 库实际启动，以下结果均来自真实 HTTP 请求
+> 与测试运行。
 
-**自动化测试：`python -m pytest tests/ -q` → `50 passed`。**
+**自动化测试：`python -m pytest tests/ -q` → `87 passed`。**
 
 - `test_accounting.py` 36 项：空板全未检、整板合格/返涂、最大序号优先且
   与列表顺序无关、迟到低序号不能覆盖高序号、迟到高序号按序号生效、撤 winner
@@ -256,11 +336,20 @@ curl -sS $BASE/plates/$P/areas
   409、完整优先级+撤单恢复链路、重复序号 409 且撤单后序号不可复用、三类
   非法请求 422 且面积不变、中文/别名/嵌套矩形解析、响应平铺字段、重算、
   **故障注入下补录与撤单两条路径均 500 且事务回滚（面积/单据沿用原数据）**。
+- `test_handover.py` 37 项（本次新增）：空板补录未检侧、重叠分组拆分、
+  **同结论换单照算**、迟到低序号被压空明细、撤单镜像交接、撤非来源单空
+  明细、撤最后一单标未检、部分覆盖未检侧、非法输入报错、**20 组随机前后
+  集合与逐毫米暴力预言机对拍一致**；HTTP 层：全流程留档查询（含 `/api`
+  前缀等价）、变更响应自带 handover、空明细已留档、**启用前操作
+  `archived=false` 未留档**、操作类型中文/英文别名与 422/404 错误码、
+  **交接核算故障注入 500 且单据/面积/留档整体回滚**、后续补录撤单重算后
+  原明细一字不差、跨连接（等价重启）留档不变、4 读线程 + 2 写线程交错下
+  查询不阻塞写且明细始终一致。
 - `test_concurrency.py` 4 项：32 单 32 线程 Barrier 交错提交后面积等于
   预言机；两板并发写互不污染；后台真实 uvicorn + httpx 下 20 单 HTTP 交错
   提交一致；重算 A 板线程持续运行时 B 板逐单提交并逐次校验面积。
 
-**`python scripts/verify_live.py`（对运行中的服务）→ 18 条断言全部通过，
+**`python scripts/verify_live.py`（对运行中的服务）→ 31 条断言全部通过，
 退出码 0：**
 
 - A 撤单恢复链（1000×500 板）：seq1 整板合格 `(500000,0,0)` → seq2 返涂
@@ -269,27 +358,47 @@ curl -sS $BASE/plates/$P/areas
   撤 seq1 回到未检 `(0,0,500000)`；active 列表为 0、全量列表保留 3 张
    cancelled 记录。
 - B 同板交错并发（96×72，24 张随机单、12 线程、提交顺序已洗牌）：
-  **24/24 全部 201，耗时 0.21s**；服务端面积
+  **24/24 全部 201，耗时 0.53s**；服务端面积
   `(pass=1651, repaint=3276, uninspected=1985)` 与独立暴力预言机逐格结果
   完全相同，合计 6912=96×72；随后显式 recalculate 结果不变。
-- C 跨板：A 板预置整板合格单后，重算线程在约数秒内完成 **25 次
+- C 跨板：A 板预置整板合格单后，重算线程在约数秒内完成 **32 次
   `POST .../recalculate` 全部 200 无错误**；同期 B 板 12 张单逐张提交，
   每次提交后 GET 面积都与“当前已提交集合”的增量预言机一致（12/12）；
   结束后 B 终态正确，A 始终 `(10000,0,0)` 未受影响。
+- D 面积交接留档（1200×600 板）：补 seq1 整板合格留档 `未检→seq1
+  720000`；补 seq2 留档 `seq1→seq2 60000`；**补 seq3 留档含同结论换单组
+  `seq1→seq3 合格→合格 30000` 与改判组 `seq2→seq3 返涂→合格 10000`**；
+  查询接口取回同一明细；撤 seq3 留档为镜像交接；**重复撤单 + 中文别名
+  `operation=撤单` 查询均沿用首次明细**；撤 seq2/seq1 留档分别为
+  `seq2→seq1 60000`、`seq1→未检 720000`（after 侧 `seq=null`）；迟到低
+  序号单来源未变返回空明细且已留档；有效单查撤单交接 404
+  `handover_not_found`、非法操作类型 422；后续补录/撤单后原明细不变。
+
+**重启持久化实测**：uvicorn 进程杀死后用同一 SQLite 库重启，
+`GET .../inspections/3/handover?operation=cancel` 返回与重启前完全一致
+（`changed=true, total=40000, groups=[[3,1,30000],[3,2,10000]]`）。
+
+**既有库迁移实测**：用旧 schema（无 `area_handovers` 表）手工建库并预置
+已撤/有效单据，新代码启动后自动补建 `area_handovers`；启用前的补录/撤单
+查询均返回 `archived=false` + “未留档”message，旧面积数据不受影响；启用后
+的新操作正常留档可查（`seq2→seq3 50000`）。
 
 **`python scripts/demo_api.py` → 退出码 0，全部断言通过**（含中文别名
 板 `板号/长度/宽度` + `序号/矩形{x,y,width,height}/结论:返涂` 解析为
-100 mm² 返涂；重复序号 409；越界 422 后面积不变；未知板 404）。
+100 mm² 返涂；交接留档分组断言；重复撤单沿用首次明细；重复序号 409；
+越界 422 后面积不变；未知板 404）。
 
 **`bash scripts/demo.sh` → 退出码 0**，完整 curl 序列落盘核对：面积依次
 为 `(0,0,720000) → (720000,0,0) → (660000,60000,0) →
 (670000,50000,0) → GET 一致 → 撤 3 回到 (660000,60000) → 撤 2 回到
-(720000,0,0)`，末尾两次错误请求分别返回 409 与 422。
+(720000,0,0)`；交接查询依次返回 `未检→1`、`1→2`、`{1→3, 2→3}`、
+`{3→1, 3→2}`（中文别名经 `--data-urlencode` 编码）、`2→1`；末尾两次
+错误请求分别返回 409 与 422。
 
 服务运行日志中上述请求全部为预期状态码，无 Traceback；`/docs` 与
-`/openapi.json` 均 200（OpenAPI 约 17 KB）；`docker-compose.yml` 已用
-YAML 解析校验，服务名 `api`/`demo` 与命名卷 `coating-data` 结构正确，
-`scripts/demo.sh` 通过 `bash -n` 语法检查。
+`/openapi.json` 均 200（含 `HandoverOut` 模型与双挂载 handover 路径）；
+`docker-compose.yml` 已用 YAML 解析校验，`scripts/demo.sh` 通过
+`bash -n` 语法检查。
 
 ## 8. 未完成项与限制（如实说明）
 
@@ -299,8 +408,8 @@ YAML 解析校验，服务名 `api`/`demo` 与命名卷 `coating-data` 结构正
    因此 `docker compose up --build` 这一步留给具备 Docker 的运行环境；
    已做的等价验证是：按 `requirements.txt` 全新安装依赖后，用与
    Dockerfile CMD 相同的 `uvicorn app.main:app --host 0.0.0.0 --port 8000`
-   启动并跑完所有脚本与测试，Compose YAML 与 Dockerfile 本身经静态核对。
-   在有 Docker 的机器上建议首跑：
+   启动并跑完所有脚本与测试（含杀进程重启验证留档持久化、旧库迁移验证），
+   Compose YAML 与 Dockerfile 本身经静态核对。在有 Docker 的机器上建议首跑：
    `docker compose up --build` → `docker compose run --rm demo` →
    `docker compose exec api python scripts/verify_live.py http://127.0.0.1:8000`。
 2. 未实现认证、授权、多租户与分页（任务未要求）；`GET /plates` 会返回
@@ -308,11 +417,15 @@ YAML 解析校验，服务名 `api`/`demo` 与命名卷 `coating-data` 结构正
 3. 撤单刻意采用**软删除且序号永不复用**（`UNIQUE(plate_no, seq)` 含
    cancelled 行），以保证审计轨迹与“序号最大优先”无歧义；若业务要求
    撤单后序号可重新分配，需要调整唯一约束与历史单语义。
-4. 核算为坐标压缩 + 逐格扫描，复杂度约 `O((2n+2)^2·n)`（n 为单板块数），
-   对单板几十至几百张单完全够用；若单板达到数千张单，建议改为扫描线 +
+4. 核算为坐标压缩 + 逐格扫描，复杂度约 `O((2n+2)^2·n)`（n 为单板块数）；
+   交接留档在每次写操作时再增加一次同量级的前后集合对比扫描，对单板
+   几十至几百张单完全够用；若单板达到数千张单，建议改为扫描线 +
    区间优先结构或空间索引。入参坐标上限设为 10 000 000 mm。
-5. 按惯例未创建 git commit（用户未明确要求提交）；全部交付物目前为工作区
+5. 交接查询按 `板号+序号+操作类型` 单笔进行（任务指定形态），暂不提供
+   按板批量导出全部留档的列表接口；如需交班汇总报表可后续加
+   `GET /plates/{plate_no}/handovers`。
+6. 按惯例未创建 git commit（用户未明确要求提交）；全部交付物目前为工作区
    未跟踪/未提交状态，可用 `git status`/`git diff` 核对后再决定提交。
-6. 本次实测产生的临时数据库与日志位于 `/tmp`（`/tmp/coating-final`、
-   `/tmp/final-verify.log`、`/tmp/final-demo.log`、`/tmp/demo-sh.log`），
-   不在仓库内；仓库内没有残留 `*.db` 文件（`.gitignore` 已覆盖）。
+7. 本次实测产生的临时数据库与日志位于 `/tmp`（`/tmp/handover-live/`、
+   `/tmp/venv-handover/`），不在仓库内；仓库内没有残留 `*.db` 文件
+   （`.gitignore` 已覆盖）。

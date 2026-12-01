@@ -61,14 +61,31 @@ run POST "/plates/${PLATE}/inspections" \
 run POST "/plates/${PLATE}/inspections" \
   '{"seq":3,"x1":0,"y1":0,"x2":200,"y2":200,"verdict":"pass","note":"迟到的高序号复检单"}'
 
+# 4b) 面积交接留档：序号3 这次补录把哪些面积从哪张单接了过来。
+#     期望两组：seq1->seq3 合格->合格 30000（同结论换单照算）、
+#     seq2->seq3 返涂->合格 10000。
+run GET "/plates/${PLATE}/inspections/3/handover?operation=create"
+
 # 5) 读取已核算面积（期望 pass=670000 repaint=50000 uninspected=0）
 run GET "/plates/${PLATE}/areas"
 
 # 6) 撤单序号 3 -> 恢复序号2的判定（期望 pass=660000 repaint=60000）
 run POST "/plates/${PLATE}/inspections/3/cancel"
 
+# 6b) 撤单交接留档（操作类型支持中文别名“撤单”；中文需 URL 编码，
+#     这里用 curl 的 -G --data-urlencode 自动完成）：
+#     期望 seq3->seq2 合格->返涂 10000、seq3->seq1 合格->合格 30000。
+echo
+echo "------------------------------------------------------------------------------"
+echo "\$ curl -sS -G '${BASE}/plates/${PLATE}/inspections/3/handover' --data-urlencode 'operation=撤单'"
+curl -sS -G "${BASE}/plates/${PLATE}/inspections/3/handover" --data-urlencode "operation=撤单" | pp
+echo
+
 # 7) DELETE 撤单序号 2 -> 恢复序号1整板合格（期望 pass=720000）
 run DELETE "/plates/${PLATE}/inspections/2"
+
+# 7b) 序号2 的撤单交接：60000 从 seq2 交回 seq1。
+run GET "/plates/${PLATE}/inspections/2/handover?operation=cancel"
 
 # 8) 查看全部检验单（含已撤单）
 run GET "/plates/${PLATE}/inspections?include_cancelled=true"
@@ -86,3 +103,4 @@ echo
 echo "=============================================================================="
 echo "试跑完成。板号 ${PLATE}。可在 ${BASE}/docs 交互查看，或："
 echo "  curl -sS ${BASE}/plates/${PLATE}/areas | python3 -m json.tool"
+echo "  curl -sS '${BASE}/plates/${PLATE}/inspections/3/handover?operation=cancel' | python3 -m json.tool"

@@ -19,13 +19,15 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
 def call(method: str, path: str, body=None):
-    url = BASE + path
+    # 查询参数可能含中文别名（如 operation=撤单），按 URL 规则百分号编码。
+    url = BASE + urllib.parse.quote(path, safe="/?=&%")
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -89,6 +91,15 @@ def area_triple(areas: dict) -> tuple[int, int, int]:
     )
 
 
+def handover_map(payload: dict) -> dict:
+    """交接响应 groups -> {(before_seq, after_seq): (area, before, after)}"""
+    return {
+        (g["before_seq"], g["after_seq"]):
+            (g["area_mm2"], g["before_verdict"], g["after_verdict"])
+        for g in payload.get("groups", [])
+    }
+
+
 def main() -> int:
     wait_for_health()
     stamp = time.strftime("%Y%m%d%H%M%S")
@@ -134,6 +145,20 @@ def main() -> int:
     expect(area_triple(payload["areas"]) == (670_000, 50_000, 0),
            "迟到高序号单按序号生效：repaint 降到 50000，pass=670000")
 
+    # 4b) 面积交接留档：序号3 这次补录从哪些单接过了多少面积。
+    #     与 seq1 同为合格（两班复检同结论），来源换了也照算。
+    status, payload = call("GET", f"/plates/{plate}/inspections/3/handover?operation=create")
+    show("查询序号3补录的面积交接（同结论换单照算）",
+         "GET", f"/plates/{plate}/inspections/3/handover?operation=create",
+         status=status, payload=payload)
+    expect(status == 200 and payload["archived"] is True,
+           f"交接查询返回 200 且已留档（实际 {status}）")
+    expect(handover_map(payload) == {
+        (1, 3): (30_000, "pass", "pass"),      # 同结论换单：seq1 -> seq3
+        (2, 3): (10_000, "repaint", "pass"),   # 改判：seq2 -> seq3
+    }, "交接分组：seq1->seq3 合格->合格 30000；seq2->seq3 返涂->合格 10000")
+    expect(payload["total_area_mm2"] == 40_000, "交接总面积 40000 mm²")
+
     # 5) 按板号读取已核算面积 ---------------------------------------------
     status, payload = call("GET", f"/plates/{plate}/areas")
     show("按板号读取核算面积", "GET", f"/plates/{plate}/areas", status=status, payload=payload)
@@ -150,6 +175,17 @@ def main() -> int:
     expect(area_triple(payload["areas"]) == (660_000, 60_000, 0),
            "撤单后恢复较早判定：pass=660000 repaint=60000")
 
+    # 6b) 撤单交接留档：镜像交接（支持中文操作别名“撤单”）。
+    status, payload = call("GET", f"/plates/{plate}/inspections/3/handover?operation=撤单")
+    show("查询序号3撤单的面积交接（中文别名 撤单）",
+         "GET", f"/plates/{plate}/inspections/3/handover?operation=撤单",
+         status=status, payload=payload)
+    expect(status == 200, f"撤单交接查询返回 200（实际 {status}）")
+    expect(handover_map(payload) == {
+        (3, 2): (10_000, "pass", "repaint"),   # 恢复 seq2 返涂
+        (3, 1): (30_000, "pass", "pass"),      # 恢复 seq1 合格（同结论也算）
+    }, "撤单交接分组：seq3->seq2 10000、seq3->seq1 30000")
+
     # 7) 再撤序号 2 -> 恢复序号 1 的整板合格 -------------------------------
     status, payload = call("DELETE", f"/plates/{plate}/inspections/2")
     show("DELETE 撤单序号2（等价 cancel）：恢复序号1整板合格",
@@ -157,6 +193,9 @@ def main() -> int:
     expect(status == 200, f"DELETE 撤单返回 200（实际 {status}）")
     expect(area_triple(payload["areas"]) == (total, 0, 0),
            "撤掉返涂单后恢复较早的整板合格判定：pass=720000")
+    cancel2_handover = payload["handover"]
+    expect(handover_map(cancel2_handover) == {(2, 1): (60_000, "repaint", "pass")},
+           "序号2撤单交接：60000 从 seq2 交回 seq1")
 
     # 8) 重复撤单幂等 -------------------------------------------------------
     status, payload = call("POST", f"/plates/{plate}/inspections/2/cancel")
@@ -164,6 +203,8 @@ def main() -> int:
          status=status, payload=payload)
     expect(status == 200 and payload.get("changed") is False,
            "重复撤单返回 200 且 changed=false")
+    expect(payload.get("handover", {}).get("groups") == cancel2_handover["groups"],
+           "重复撤单沿用首次撤单的交接明细")
 
     # 9) 别名 / 中文结论 / 嵌套矩形也能解析 ---------------------------------
     alias_plate = f"P-ALIAS-{stamp}"

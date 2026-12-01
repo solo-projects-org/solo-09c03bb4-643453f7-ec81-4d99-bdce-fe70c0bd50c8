@@ -68,3 +68,8 @@ class SeqConflict(ApiError):
 class AccountingFailed(ApiError):
     status_code = 500
     code = "accounting_failed"
+
+
+class HandoverNotFound(ApiError):
+    status_code = 404
+    code = "handover_not_found"

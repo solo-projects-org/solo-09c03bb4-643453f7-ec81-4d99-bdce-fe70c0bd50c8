@@ -61,6 +61,25 @@ CREATE TABLE IF NOT EXISTS plate_areas (
     active_order_count   INTEGER NOT NULL DEFAULT 0 CHECK (active_order_count >= 0),
     computed_at          TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- 单次补录/撤单引起的面积交接留档：与检验单变更、面积核算在同一事务写入。
+-- 每组 (plate_no, seq, operation) 至多一行：序号板内唯一且不复用，补录只
+-- 发生一次；重复撤单幂等，沿用首次撤单留下的明细，不重复插行。
+-- 启用本功能之前已存在的操作没有对应行，查询时按“未留档”标记返回。
+CREATE TABLE IF NOT EXISTS area_handovers (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    plate_no       TEXT NOT NULL REFERENCES plates(plate_no) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL CHECK (seq >= 1),
+    operation      TEXT NOT NULL CHECK (operation IN ('create', 'cancel')),
+    changed        INTEGER NOT NULL DEFAULT 0 CHECK (changed IN (0, 1)),
+    total_area_mm2 INTEGER NOT NULL DEFAULT 0 CHECK (total_area_mm2 >= 0),
+    groups_json    TEXT NOT NULL,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (plate_no, seq, operation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_area_handovers_plate
+    ON area_handovers (plate_no, seq, operation);
 """
 
 

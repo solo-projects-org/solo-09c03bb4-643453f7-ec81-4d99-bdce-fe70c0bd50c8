@@ -49,6 +49,39 @@ def normalize_verdict(raw: Any) -> str:
     )
 
 
+OPERATION_CREATE = "create"
+OPERATION_CANCEL = "cancel"
+VALID_OPERATIONS = (OPERATION_CREATE, OPERATION_CANCEL)
+
+_CREATE_WORDS = {
+    "create", "created", "add", "added", "append", "submit", "submitted",
+    "insert", "register", "post", "new",
+    "补录", "录入", "新增", "补登", "补报", "登记",
+}
+_CANCEL_WORDS = {
+    "cancel", "cancelled", "canceled", "revoke", "revoked", "withdraw",
+    "withdrawn", "delete", "deleted", "remove", "removed",
+    "撤单", "撤销", "撤回", "取消",
+}
+
+
+def normalize_operation(raw: Any) -> str:
+    """把操作类型的中英文写法归一为 ``create``（补录）/ ``cancel``（撤单）。"""
+    if raw is None:
+        raise ValueError("缺少操作类型 operation（create=补录，cancel=撤单）")
+    if isinstance(raw, bool):
+        raise ValueError(f"操作类型不能是布尔值 {raw!r}")
+    text = str(raw).strip().lower()
+    compact = text.replace(" ", "").replace("-", "").replace("_", "")
+    if text in _CREATE_WORDS or compact in _CREATE_WORDS:
+        return OPERATION_CREATE
+    if text in _CANCEL_WORDS or compact in _CANCEL_WORDS:
+        return OPERATION_CANCEL
+    raise ValueError(
+        f"无法识别的操作类型 {raw!r}；请使用 'create'（补录）或 'cancel'（撤单）"
+    )
+
+
 def _case_insensitive_get(d: dict[str, Any], names: tuple[str, ...]) -> Any:
     lower_map = {str(k).strip().lower(): k for k in d}
     for name in names:
@@ -262,6 +295,42 @@ class InspectionResultOut(BaseModel):
     inspection: InspectionOut
     areas: AreasOut
     changed: bool = True
+    handover: Optional["HandoverOut"] = None
+
+
+class HandoverGroupOut(BaseModel):
+    """一组判定来源交接：``before_seq`` 的单把 ``area_mm2`` 交给 ``after_seq``。
+
+    某一侧无有效单覆盖时该侧 ``seq`` 为 ``null``、结论为 ``uninspected``。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    before_seq: Optional[int]
+    before_verdict: str
+    after_seq: Optional[int]
+    after_verdict: str
+    area_mm2: int
+
+
+class HandoverOut(BaseModel):
+    """单次补录/撤单引起的面积交接留档。
+
+    ``archived=false`` 表示该操作发生于留档功能启用前（既有库迁移），
+    此时 ``groups`` 为空并附 ``message`` 说明。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    plate_no: str
+    seq: int
+    operation: str
+    archived: bool
+    changed: Optional[bool] = None
+    total_area_mm2: Optional[int] = None
+    groups: list[HandoverGroupOut] = Field(default_factory=list)
+    recorded_at: Optional[str] = None
+    message: Optional[str] = None
 
 
 class PlateOut(BaseModel):
